@@ -10,6 +10,21 @@ const PACKAGES = Object.freeze({
 });
 const REGIONS={"صلاح الدين":["تكريت","بيجي","الدور","سامراء","الشرقاط","العلم","بلد","مناطق أخرى في صلاح الدين"],"كركوك":["كركوك","الحويجة","داقوق","الدبس","مناطق أخرى في كركوك"]};
 const $=id=>document.getElementById(id);
+const TURNSTILE_SITE_KEY="0x4AAAAAAGeNUaFKn3ilrW-Y";
+let turnstileLoader;
+function loadTurnstile(){
+ if(window.turnstile?.render)return Promise.resolve(window.turnstile);
+ if(!turnstileLoader)turnstileLoader=new Promise((resolve,reject)=>{
+   const script=document.createElement("script");
+   script.src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+   script.async=true;
+   const timer=setTimeout(()=>{script.remove();reject(Error("انتهت مهلة تحميل التحقق"));},15000);
+   script.onload=()=>{clearTimeout(timer);if(window.turnstile?.ready)window.turnstile.ready(()=>resolve(window.turnstile));else reject(Error("تعذر تحميل التحقق"));};
+   script.onerror=()=>{clearTimeout(timer);script.remove();reject(Error("تعذر تحميل التحقق"));};
+   document.head.appendChild(script);
+ }).catch(error=>{turnstileLoader=null;throw error;});
+ return turnstileLoader;
+}
 const safe=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const boardAddress=s=>[s.street,s.area].filter(Boolean).join(" • ")||s.city||s.code;
 export function packageForSite(site){
@@ -27,6 +42,33 @@ export function setupBookings({db,getState,toast}){
  const countries=$("bookingGovernorate"),cities=$("bookingCity"),sites=$("bookingSite"),category=$("bookingCategory"),duration=$("bookingDuration");
  const modal=$("bookingModal"),bar=$("bookingMapPicker"),chosen=new Map(),eArea=$("bookingEArea");
  let busy=false,selecting=false,dirty=false,currentCategory='A',beforeMapSelection=null;
+ let widgetId=null,token="",widgetLoading=false;
+ const verifyBox=document.createElement("section");
+ verifyBox.setAttribute("aria-label","التحقق الأمني");
+ verifyBox.style.cssText="display:grid;gap:8px;justify-items:center;margin:12px 0;min-width:0;";
+ verifyBox.innerHTML='<div style="font-weight:700">التحقق الأمني</div><div style="font-size:12px;text-align:center;opacity:.8">يرجى التحقق من أنك إنسان قبل إرسال الطلب.</div><div id="bookingTurnstile" dir="ltr" style="width:100%;max-width:300px;min-width:0;"></div><div id="bookingVerifyStatus" role="status" style="font-size:12px;text-align:center"></div><button type="button" id="bookingVerifyRetry" class="btn btn-ghost" hidden>إعادة محاولة التحقق</button>';
+ $("bookingSend").before(verifyBox);
+ const status=(message,retry=false)=>{$("bookingVerifyStatus").textContent=message;$("bookingVerifyRetry").hidden=!retry;};
+ function clearVerification(){
+   token="";
+   if(widgetId!==null){try{window.turnstile.reset(widgetId);status("جاري التحقق…");}catch{widgetId=null;}}
+ }
+ async function ensureVerification(){
+   if(widgetId!==null||widgetLoading)return;
+   widgetLoading=true;status("جاري تحميل التحقق…");
+   try{
+     const api=await loadTurnstile();
+     widgetId=api.render("#bookingTurnstile",{
+       sitekey:TURNSTILE_SITE_KEY,action:"booking",theme:"auto",size:"flexible",language:"ar",
+       callback:value=>{token=value;status("تم التحقق بنجاح");},
+       "expired-callback":()=>{token="";status("انتهت صلاحية التحقق. يرجى إعادته.",true);},
+       "timeout-callback":()=>{token="";status("انتهت مهلة التحقق. حاول مرة أخرى.",true);},
+       "error-callback":()=>{token="";status("تعذر التحقق. حاول مرة أخرى.",true);return true;}
+     });
+   }catch{status("تعذر تحميل التحقق. تأكد من اتصال الإنترنت.",true);}
+   finally{widgetLoading=false;}
+ }
+ $("bookingVerifyRetry").addEventListener("click",()=>{if(widgetId!==null)clearVerification();else void ensureVerification();});
  const available=s=>s?.published&&s.status==="available";
  const inventory=()=>getState().sites||[];
  const validSite=id=>inventory().find(s=>s.id===id&&available(s)&&packageForSite(s)===category.value);
@@ -141,6 +183,8 @@ export function setupBookings({db,getState,toast}){
    selecting=false;bar.hidden=true;modal.hidden=false;restoreScroll();
    $("bookingForm").hidden=false;$("bookingResult").hidden=true;
    $("bookingSend").disabled=false;
+   if(!preserve)clearVerification();
+   void ensureVerification();
    writePackage();
    $("bookingPhone").dispatchEvent(new Event("input"));
  }
@@ -199,10 +243,16 @@ export function setupBookings({db,getState,toast}){
    };
    if(payload.p_customer_name.length<2||payload.p_company_name.length<2){toast("اكتب اسم الزبون واسم الجهة الإعلانية بشكل صحيح.");return;}
    if(!/^\d{11}$/.test(payload.p_phone)){toast("رقم الهاتف يجب أن يكون 11 رقماً بالضبط.");return}
+   if(!token){void ensureVerification();verifyBox.scrollIntoView({behavior:"smooth",block:"center"});toast("أكمل التحقق الأمني قبل إرسال الطلب.");return;}
    busy=true;$("bookingSend").disabled=true;$("bookingSend").textContent="جاري إرسال الطلب…";
    try{
-     const {data,error}=await db.rpc("submit_booking_request_v2",payload);
-     if(error)throw error;
+     const {supabaseUrl,supabaseAnonKey}=window.RAAFAT_CONFIG;
+     const response=await fetch(supabaseUrl+"/functions/v1/verified-booking",{
+       method:"POST",headers:{"Content-Type":"application/json",apikey:supabaseAnonKey},
+       body:JSON.stringify({booking:payload,turnstile_token:token}),signal:AbortSignal.timeout(30000)
+     });
+     const {data,error}=await response.json();
+     if(!response.ok||error)throw Error(error||"تعذر إكمال التحقق الأمني");
      const result=data?.[0];if(!result)throw Error("لم ترجع قاعدة البيانات رقم الحجز");
      $("bookingForm").hidden=true;$("bookingResult").hidden=false;
      $("bookingReference").textContent=result.reference;
@@ -211,7 +261,7 @@ export function setupBookings({db,getState,toast}){
      $("bookingWhatsApp").href=whatsappLink(result,payload,selected);
      dirty=false;toast("تم تسجيل طلب الحجز بنجاح.");
    }catch(err){console.error("Booking failed:",err.message);toast("تعذر تسجيل الحجز: "+(err.message||"يرجى المحاولة لاحقاً"));}
-   finally{busy=false;$("bookingSend").disabled=false;$("bookingSend").textContent="تأكيد إرسال طلب الحجز";}
+   finally{busy=false;clearVerification();$("bookingSend").disabled=false;$("bookingSend").textContent="تأكيد إرسال طلب الحجز";}
  }
  async function track(token){
    if(!db)return;
