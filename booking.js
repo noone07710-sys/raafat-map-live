@@ -13,15 +13,28 @@ const $=id=>document.getElementById(id);
 const TURNSTILE_SITE_KEY="0x4AAAAAAGeNUaFKn3ilrW-Y";
 let turnstileLoader;
 function loadTurnstile(){
- if(window.turnstile?.render)return Promise.resolve(window.turnstile);
+ if(typeof window.turnstile?.render==="function")return Promise.resolve(window.turnstile);
  if(!turnstileLoader)turnstileLoader=new Promise((resolve,reject)=>{
+   let settled=false;
    const script=document.createElement("script");
-   script.src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+   const callbackName="raafatTurnstileLoaded";
+   let timer,poll;
+   const finish=(error)=>{
+     if(settled)return;
+     settled=true;clearTimeout(timer);clearInterval(poll);
+     if(error){script.remove();reject(error);}
+     else resolve(window.turnstile);
+   };
+   const check=()=>{if(typeof window.turnstile?.render==="function")finish();};
+   window[callbackName]=check;
+   script.src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload="+callbackName;
    script.async=true;
-   const timer=setTimeout(()=>{script.remove();reject(Error("انتهت مهلة تحميل التحقق"));},15000);
-   script.onload=()=>{clearTimeout(timer);if(window.turnstile?.ready)window.turnstile.ready(()=>resolve(window.turnstile));else reject(Error("تعذر تحميل التحقق"));};
-   script.onerror=()=>{clearTimeout(timer);script.remove();reject(Error("تعذر تحميل التحقق"));};
+   script.onload=check;
+   script.onerror=()=>finish(Error("تعذر الاتصال بخدمة Cloudflare"));
+   timer=setTimeout(()=>finish(Error("انتهت مهلة تحميل مكتبة Cloudflare")),15000);
+   poll=setInterval(check,150);
    document.head.appendChild(script);
+   check();
  }).catch(error=>{turnstileLoader=null;throw error;});
  return turnstileLoader;
 }
@@ -42,33 +55,47 @@ export function setupBookings({db,getState,toast}){
  const countries=$("bookingGovernorate"),cities=$("bookingCity"),sites=$("bookingSite"),category=$("bookingCategory"),duration=$("bookingDuration");
  const modal=$("bookingModal"),bar=$("bookingMapPicker"),chosen=new Map(),eArea=$("bookingEArea");
  let busy=false,selecting=false,dirty=false,currentCategory='A',beforeMapSelection=null;
- let widgetId=null,token="",widgetLoading=false;
+ let widgetId=null,token="",widgetLoading=false,verifyTimer=null,verifyGeneration=0;
  const verifyBox=document.createElement("section");
  verifyBox.setAttribute("aria-label","التحقق الأمني");
  verifyBox.style.cssText="display:grid;gap:8px;justify-items:center;margin:12px 0;min-width:0;";
- verifyBox.innerHTML='<div style="font-weight:700">التحقق الأمني</div><div style="font-size:12px;text-align:center;opacity:.8">يرجى التحقق من أنك إنسان قبل إرسال الطلب.</div><div id="bookingTurnstile" dir="ltr" style="width:100%;max-width:300px;min-width:0;"></div><div id="bookingVerifyStatus" role="status" style="font-size:12px;text-align:center"></div><button type="button" id="bookingVerifyRetry" class="btn btn-ghost" hidden>إعادة محاولة التحقق</button>';
+ verifyBox.innerHTML='<div style="font-weight:700">التحقق الأمني</div><div style="font-size:12px;text-align:center;opacity:.8">يرجى التحقق من أنك إنسان قبل إرسال الطلب.</div><div id="bookingTurnstile" dir="ltr" style="display:block;width:100%;max-width:300px;min-height:65px;min-width:0;"></div><div id="bookingVerifyStatus" role="status" style="font-size:12px;text-align:center"></div><button type="button" id="bookingVerifyRetry" class="btn btn-ghost" hidden>إعادة محاولة التحقق</button>';
  $("bookingSend").before(verifyBox);
  const status=(message,retry=false)=>{$("bookingVerifyStatus").textContent=message;$("bookingVerifyRetry").hidden=!retry;};
  function clearVerification(){
-   token="";
-   if(widgetId!==null){try{window.turnstile.reset(widgetId);status("جاري التحقق…");}catch{widgetId=null;}}
+   token="";verifyGeneration++;clearTimeout(verifyTimer);
+   if(widgetId!==null){try{window.turnstile?.remove(widgetId);}catch(error){console.warn("Turnstile remove:",error);}}
+   widgetId=null;widgetLoading=false;$("bookingTurnstile").replaceChildren();
+ }
+ function verificationError(code){
+   const text=String(code||"");
+   if(text==="110200")return "الدومين غير مصرح به في إعدادات Cloudflare (110200).";
+   if(text==="110100"||text==="110110")return "مفتاح التحقق غير صالح ("+text+").";
+   if(text==="200500")return "تعذر تحميل إطار التحقق (200500). تأكد من عدم حجب challenges.cloudflare.com.";
+   return "تعذر التحقق. أعد المحاولة"+(text?" ("+text+")":"")+".";
  }
  async function ensureVerification(){
-   if(widgetId!==null||widgetLoading)return;
-   widgetLoading=true;status("جاري تحميل التحقق…");
+   if(widgetId!==null||widgetLoading||modal.hidden)return;
+   const generation=++verifyGeneration;
+   const current=()=>generation===verifyGeneration;
+   widgetLoading=true;status("جاري تحميل خدمة Cloudflare…");
    try{
      const api=await loadTurnstile();
-     widgetId=api.render("#bookingTurnstile",{
-       sitekey:TURNSTILE_SITE_KEY,action:"booking",theme:"auto",size:"flexible",language:"ar",
-       callback:value=>{token=value;status("تم التحقق بنجاح");},
-       "expired-callback":()=>{token="";status("انتهت صلاحية التحقق. يرجى إعادته.",true);},
-       "timeout-callback":()=>{token="";status("انتهت مهلة التحقق. حاول مرة أخرى.",true);},
-       "error-callback":()=>{token="";status("تعذر التحقق. حاول مرة أخرى.",true);return true;}
+     if(!current())return;
+     status("جاري التحقق من المتصفح…");
+     verifyTimer=setTimeout(()=>{if(current()&&!token)status("لم يكتمل التحقق بعد. إن لم يظهر المربع، تأكد من اتصال الإنترنت أو إعدادات حجب المحتوى.",true);},20000);
+     widgetId=api.render($("bookingTurnstile"),{
+       sitekey:TURNSTILE_SITE_KEY,action:"booking",theme:"auto",size:"flexible",language:"auto",appearance:"always",
+       callback:value=>{if(!current())return;clearTimeout(verifyTimer);token=value;status("تم التحقق بنجاح");},
+       "before-interactive-callback":()=>{if(current()){clearTimeout(verifyTimer);status("اضغط على مربع التحقق لإكمال الطلب.");}},
+       "expired-callback":()=>{if(current()){token="";status("انتهت صلاحية التحقق. يرجى إعادته.",true);}},
+       "timeout-callback":()=>{if(current()){token="";status("انتهت مهلة التحقق. حاول مرة أخرى.",true);}},
+       "error-callback":code=>{if(current()){clearTimeout(verifyTimer);token="";console.warn("Raafat Turnstile:",code);status(verificationError(code),true);}return true;}
      });
-   }catch{status("تعذر تحميل التحقق. تأكد من اتصال الإنترنت.",true);}
-   finally{widgetLoading=false;}
+   }catch(error){if(current()){clearTimeout(verifyTimer);console.warn("Raafat Turnstile load:",error);status("تعذر تحميل التحقق. تأكد من اتصال الإنترنت أو إعدادات حجب المحتوى.",true);}}
+   finally{if(current())widgetLoading=false;}
  }
- $("bookingVerifyRetry").addEventListener("click",()=>{if(widgetId!==null)clearVerification();else void ensureVerification();});
+ $("bookingVerifyRetry").addEventListener("click",()=>{if(!busy){clearVerification();void ensureVerification();}});
  const available=s=>s?.published&&s.status==="available";
  const inventory=()=>getState().sites||[];
  const validSite=id=>inventory().find(s=>s.id===id&&available(s)&&packageForSite(s)===category.value);
@@ -261,7 +288,7 @@ export function setupBookings({db,getState,toast}){
      $("bookingWhatsApp").href=whatsappLink(result,payload,selected);
      dirty=false;toast("تم تسجيل طلب الحجز بنجاح.");
    }catch(err){console.error("Booking failed:",err.message);toast("تعذر تسجيل الحجز: "+(err.message||"يرجى المحاولة لاحقاً"));}
-   finally{busy=false;clearVerification();$("bookingSend").disabled=false;$("bookingSend").textContent="تأكيد إرسال طلب الحجز";}
+   finally{busy=false;clearVerification();if(!$("bookingForm").hidden)void ensureVerification();$("bookingSend").disabled=false;$("bookingSend").textContent="تأكيد إرسال طلب الحجز";}
  }
  async function track(token){
    if(!db)return;
