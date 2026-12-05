@@ -36,6 +36,12 @@ const el = byId;
 const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const format = value => Number(value).toLocaleString("en-US",{maximumFractionDigits:2});
 const number = value => Number(value);
+const recoveryHash=new URLSearchParams(location.hash.slice(1));
+const recoveryQuery=new URLSearchParams(location.search);
+const recoveryIntent=recoveryHash.get("type")==="recovery"||recoveryQuery.get("recovery")==="1";
+const recoveryAccessToken=recoveryHash.get("type")==="recovery"?recoveryHash.get("access_token"):null;
+const recoveryLinkError=recoveryHash.get("error_code")||recoveryQuery.get("error_code");
+let recoveryUserId=null,recoveryReady=false,recoveryHandled=false,recoveryBusy=false;
 const config = window.RAAFAT_CONFIG || {};
 const hasConfig = /^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(config.supabaseUrl || "") && String(config.supabaseAnonKey || "").length > 20;
 const db = hasConfig ? createClient(config.supabaseUrl, config.supabaseAnonKey, {
@@ -1195,16 +1201,22 @@ function refreshAdmin(){
 }
 async function authCheck(){
  if(!db)return;
- const {data:auth}=await db.auth.getUser();
- state.user=auth?.user||null;
- state.staff=false;
- state.staffRole=null;state.staffName="";
- if(state.user){
-  const {data,error}=await db.from("staff_members").select("role,display_name").eq("user_id",state.user.id).maybeSingle();
-  if(!error && data && ["admin","editor"].includes(data.role)){state.staff=true;state.staffRole=data.role;state.staffName=data.display_name||"";}
- }
+ let result="signed_out";
+ try{
+  const {data:auth,error:authError}=await db.auth.getUser();
+  state.user=auth?.user||null;
+  state.staff=false;state.staffRole=null;state.staffName="";
+  if(authError&&authError.name!=="AuthSessionMissingError")result="unavailable";
+  else if(state.user){
+   const {data,error}=await db.from("staff_members").select("role,display_name").eq("user_id",state.user.id).maybeSingle();
+   if(error){console.warn("Staff permission lookup:",error.code);result="unavailable";}
+   else if(data&&["admin","editor"].includes(data.role)){state.staff=true;state.staffRole=data.role;state.staffName=data.display_name||"";result="staff";}
+   else result="not_staff";
+  }
+ }catch(error){state.user=null;state.staff=false;state.staffRole=null;state.staffName="";result="unavailable";console.warn("Auth check failed");}
  refreshAdmin();
-  syncLiveChannels();
+ syncLiveChannels();
+ return result;
 }
 function applySiteSettings(data){
  if(!data)return;
@@ -1533,7 +1545,8 @@ async function signIn(event){
  try{
   const {error}=await db.auth.signInWithPassword({email,password});
   if(error)throw error;
-  await authCheck();
+  const access=await authCheck();
+  if(access==="unavailable")throw Error("تعذر التحقق من صلاحيات حسابك مؤقتاً. حاول تسجيل الدخول مجدداً.");
   if(!state.staff){
     await db.auth.signOut();
     state.user=null;
@@ -1562,7 +1575,7 @@ async function requestAdminPasswordReset(){
  btn.disabled=true;
  try{
    const {error}=await db.auth.resetPasswordForEmail(email,{
-     redirectTo:window.location.origin+window.location.pathname
+     redirectTo:"https://raafatco.com/?recovery=1"
    });
    if(error)throw error;
    toast("إذا كان البريد مسجلاً، ستصلك رسالة لاستعادة كلمة المرور.");
@@ -1570,6 +1583,37 @@ async function requestAdminPasswordReset(){
    toast("تعذّر إرسال الرسالة. راجع إعدادات بريد Supabase (SMTP).");
    console.warn("Recovery email request failed:",err.message);
  }finally{btn.disabled=false;}
+}
+async function handlePasswordRecovery(){
+ if(!db||!recoveryReady||recoveryHandled||recoveryBusy||(!recoveryIntent&&!recoveryUserId))return;
+ recoveryBusy=true;
+ try{
+   const {data,error}=await db.auth.getSession();
+   const session=data?.session;
+   const verified=Boolean(session?.user?.id&&(
+     (recoveryUserId&&session.user.id===recoveryUserId)||
+     (recoveryAccessToken&&session.access_token===recoveryAccessToken)
+   ));
+   if(error||recoveryLinkError||!verified){
+     recoveryHandled=true;
+     if(!state.staff)openModal("loginModal");
+     toast("رابط الاستعادة غير صالح أو انتهت صلاحيته. اطلب رابطاً جديداً من الموقع الرسمي.");
+     return;
+   }
+   const access=await authCheck();
+   if(access==="unavailable"){
+     toast("تعذر التحقق من صلاحيات الحساب مؤقتاً. حدّث الصفحة أو اطلب رابطاً جديداً.");
+     return;
+   }
+   recoveryHandled=true;
+   if(access!=="staff"||state.user?.id!==session.user.id){
+     if(!state.staff)openModal("loginModal");
+     toast("رابط الاستعادة لا يخص حساب إدارة معتمداً.");
+     return;
+   }
+   closeModal("loginModal");
+   openModal("passwordModal");
+ }finally{recoveryBusy=false;}
 }
 async function changeAdminPassword(event){
  event.preventDefault();
@@ -1584,6 +1628,7 @@ async function changeAdminPassword(event){
    const {error}=await db.auth.updateUser({password:pw});
    if(error)throw error;
    el("changePasswordForm").reset();
+   if(recoveryIntent||recoveryUserId){const url=new URL(location.href);url.searchParams.delete("recovery");history.replaceState(null,"",url.pathname+url.search);recoveryUserId=null;}
    closeModal("passwordModal");
    toast("تم تغيير كلمة المرور بنجاح.");
  }catch(error){toast("تعذر تغيير كلمة المرور: "+(error.message||"حاول مجدداً."));}
@@ -1758,17 +1803,10 @@ function events(){
 async function main(){
  // Listen without blocking the auth callback; Supabase handles recovery tokens.
  if(db){
-   db.auth.onAuthStateChange((event)=>{
+   db.auth.onAuthStateChange((event,session)=>{
      if(event==="PASSWORD_RECOVERY"){
-       setTimeout(async()=>{
-         await authCheck();
-         if(state.staff){
-           closeModal("loginModal");
-           openModal("passwordModal");
-         }else{
-           toast("رابط الاستعادة لا يخص حساب إدارة معتمداً.");
-         }
-       },0);
+       recoveryUserId=session?.user?.id||null;
+       setTimeout(()=>void handlePasswordRecovery(),0);
      }
    });
  }
@@ -1824,10 +1862,12 @@ async function main(){
   return;
  }
  await authCheck();
+ recoveryReady=true;
+ await handlePasswordRecovery();
  if(state.staffRole==="admin")void cleanPendingPhotoFiles();
  await loadSiteSettings();
  await loadStreets();
- if(ADMIN_ENTRY&&!state.staff)openModal("loginModal");
+ if(ADMIN_ENTRY&&!state.staff&&el("passwordModal").hidden)openModal("loginModal");
  await loadSites();
  // An empty inventory is not a blank map: introduce the service areas.
  if(!state.sites.length&&!state.selected&&!location.hash.startsWith("#site=")
