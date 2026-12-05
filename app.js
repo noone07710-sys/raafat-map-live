@@ -1565,24 +1565,45 @@ async function signIn(event){
  }
  finally{button.disabled=false}
 }
+const recoveryLimits=new Map();
+let recoveryRequestPending=false,recoveryCountdownTimer=null;
+const recoveryEmail=()=>el("email").value.trim().toLowerCase();
+function refreshRecoveryButton(){
+ const btn=el("requestPasswordReset");
+ if(!btn)return;
+ clearTimeout(recoveryCountdownTimer);
+ const limit=recoveryLimits.get(recoveryEmail());
+ const seconds=limit?Math.max(0,Math.ceil((limit.until-Date.now())/1000)):0;
+ btn.disabled=recoveryRequestPending||seconds>0;
+ btn.textContent=recoveryRequestPending?"جاري الإرسال…":seconds>0?
+   (limit.remaining===0?"بلغت الحد اليومي • "+Math.ceil(seconds/3600)+" س":"إعادة الإرسال بعد "+seconds+" ثانية"):
+   "استعادة كلمة المرور";
+ if(seconds>0)recoveryCountdownTimer=setTimeout(refreshRecoveryButton,500);
+}
 async function requestAdminPasswordReset(){
  if(!db){toast("الخدمة غير متاحة حالياً.");return;}
- const email=el("email").value.trim();
+ const email=recoveryEmail();
  if(!email||!el("email").checkValidity()){
    toast("أدخل البريد الإلكتروني أولاً.");return;
  }
- const btn=el("requestPasswordReset");
- btn.disabled=true;
+ if(recoveryRequestPending)return;
+ const cached=recoveryLimits.get(email);
+ if(cached&&cached.until>Date.now()){refreshRecoveryButton();return;}
+ recoveryRequestPending=true;refreshRecoveryButton();
  try{
-   const {error}=await db.auth.resetPasswordForEmail(email,{
-     redirectTo:"https://raafatco.com/?recovery=1"
+   const response=await fetch(config.supabaseUrl+"/functions/v1/limited-recovery",{
+     method:"POST",headers:{"Content-Type":"application/json",apikey:config.supabaseAnonKey},
+     body:JSON.stringify({email}),signal:AbortSignal.timeout(30000)
    });
-   if(error)throw error;
-   toast("إذا كان البريد مسجلاً، ستصلك رسالة لاستعادة كلمة المرور.");
+   const result=await response.json();
+   if(Number.isFinite(result.retry_after)&&result.retry_after>0){
+     recoveryLimits.set(email,{until:Date.now()+result.retry_after*1000,remaining:result.remaining});
+   }
+   if(!response.ok||!result.ok)throw Error(result.error||"تعذر إرسال رسالة الاستعادة.");
+   toast("إذا كان البريد مسجلاً، ستصلك رسالة استعادة. الطلبات المتبقية خلال 24 ساعة: "+result.remaining);
  }catch(err){
-   toast("تعذّر إرسال الرسالة. راجع إعدادات بريد Supabase (SMTP).");
-   console.warn("Recovery email request failed:",err.message);
- }finally{btn.disabled=false;}
+   toast(err.message||"تعذر إرسال رسالة الاستعادة.");
+ }finally{recoveryRequestPending=false;refreshRecoveryButton();}
 }
 async function handlePasswordRecovery(){
  if(!db||!recoveryReady||recoveryHandled||recoveryBusy||(!recoveryIntent&&!recoveryUserId))return;
@@ -1737,6 +1758,8 @@ function events(){
  el("changePasswordButton").addEventListener("click",()=>{if(state.staff)openModal("passwordModal")});
  el("changePasswordForm").addEventListener("submit",changeAdminPassword);
  el("requestPasswordReset").addEventListener("click",()=>void requestAdminPasswordReset());
+ el("email").addEventListener("input",refreshRecoveryButton);
+ refreshRecoveryButton();
  el("pickMap").addEventListener("click",()=>{
    if(!state.map){toast("الخريطة غير متاحة.");return;}
    state.pick=true;
