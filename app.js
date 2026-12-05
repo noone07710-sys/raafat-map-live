@@ -39,6 +39,9 @@ const number = value => Number(value);
 const recoveryHash=new URLSearchParams(location.hash.slice(1));
 const recoveryQuery=new URLSearchParams(location.search);
 const recoveryIntent=recoveryHash.get("type")==="recovery"||recoveryQuery.get("recovery")==="1";
+let pendingRecoveryToken=recoveryHash.get("recovery_token");
+if(pendingRecoveryToken&&!/^[A-Za-z0-9_-]{32,256}$/.test(pendingRecoveryToken))pendingRecoveryToken=null;
+let recoverySubmitBusy=false;
 const recoveryAccessToken=recoveryHash.get("type")==="recovery"?recoveryHash.get("access_token"):null;
 const recoveryLinkError=recoveryHash.get("error_code")||recoveryQuery.get("error_code");
 let recoveryUserId=null,recoveryReady=false,recoveryHandled=false,recoveryBusy=false;
@@ -1606,7 +1609,13 @@ async function requestAdminPasswordReset(){
  }finally{recoveryRequestPending=false;refreshRecoveryButton();}
 }
 async function handlePasswordRecovery(){
- if(!db||!recoveryReady||recoveryHandled||recoveryBusy||(!recoveryIntent&&!recoveryUserId))return;
+ if(!db||!recoveryReady||recoveryHandled||recoveryBusy||recoverySubmitBusy||(!recoveryIntent&&!recoveryUserId&&!pendingRecoveryToken))return;
+ if(pendingRecoveryToken){
+   recoveryHandled=true;
+   closeModal("loginModal");
+   openModal("passwordModal");
+   return;
+ }
  recoveryBusy=true;
  try{
    const {data,error}=await db.auth.getSession();
@@ -1638,14 +1647,32 @@ async function handlePasswordRecovery(){
 }
 async function changeAdminPassword(event){
  event.preventDefault();
- if(!db||!state.staff){toast("هذه الخدمة متاحة للإدارة فقط.");return;}
+ if(!db||(!state.staff&&!pendingRecoveryToken)){toast("هذه الخدمة متاحة للإدارة فقط.");return;}
  const pw=el("newAdminPassword").value;
  const confirm=el("confirmAdminPassword").value;
  if(pw.length<14){toast("اختَر كلمة مرور من 14 حرفاً على الأقل.");return;}
  if(pw!==confirm){toast("تأكيد كلمة المرور غير مطابق.");return;}
  const button=el("changePasswordForm").querySelector('button[type="submit"]');
- button.disabled=true;
+ if(recoverySubmitBusy)return;
+ recoverySubmitBusy=true;button.disabled=true;
  try{
+   if(pendingRecoveryToken){
+     const {data,error}=await db.auth.verifyOtp({token_hash:pendingRecoveryToken,type:"recovery"});
+     if(error||!data?.session?.user?.id)throw Error("رابط الاستعادة غير صالح أو مستخدم. اطلب رابطاً جديداً.");
+     const recoveredId=data.session.user.id;
+     pendingRecoveryToken=null;
+     recoveryUserId=recoveredId;
+     const url=new URL(location.href);
+     url.hash="";url.searchParams.delete("recovery");
+     history.replaceState(null,"",url.pathname+url.search);
+     const access=await authCheck();
+     if(access!=="staff"||state.user?.id!==recoveredId){
+       if(access==="not_staff")await db.auth.signOut();
+       throw Error(access==="unavailable"?"تعذر التحقق من صلاحيات الحساب. سجّل الدخول أو اطلب رابطاً جديداً.":"هذا الحساب غير مخوّل للإدارة.");
+     }
+   }
+   if(!state.staff)throw Error("هذا الحساب غير مخوّل للإدارة.");
+   if(recoveryUserId&&state.user?.id!==recoveryUserId)throw Error("جلسة الاستعادة تغيرت. اطلب رابطاً جديداً.");
    const {error}=await db.auth.updateUser({password:pw});
    if(error)throw error;
    el("changePasswordForm").reset();
@@ -1653,7 +1680,7 @@ async function changeAdminPassword(event){
    closeModal("passwordModal");
    toast("تم تغيير كلمة المرور بنجاح.");
  }catch(error){toast("تعذر تغيير كلمة المرور: "+(error.message||"حاول مجدداً."));}
- finally{button.disabled=false;}
+ finally{recoverySubmitBusy=false;button.disabled=false;}
 }
 async function signOut(){
  if(!db)return;
